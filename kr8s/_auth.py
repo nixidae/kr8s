@@ -1,15 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import base64
+import contextlib
 import ipaddress
 import json
 import logging
 import os
 import pathlib
 import ssl
+import time
+import weakref
+from collections.abc import AsyncGenerator
 from typing import Optional, Union
 
 import anyio
+import anyio.to_thread
+import httpx
 
 from ._async_utils import NamedTemporaryFile, check_output
 from ._config import KubeConfigSet
@@ -18,7 +24,42 @@ from ._types import PathType
 logger = logging.getLogger(__name__)
 
 
-class KubeAuth:
+def _remove_files(paths: list[str]) -> None:
+    """Remove files, ignoring any that no longer exist."""
+    while paths:
+        path = paths.pop()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.debug(f"Unable to remove temporary file {path}: {e}")
+
+
+def _resolve_kubeconfig_path(path: str, origin: Optional[PathType]) -> str:
+    """Resolve a relative path against the directory of the kubeconfig that set it.
+
+    This matches ``ResolveLocalPaths`` in client-go. A path from a dict config
+    has no origin and is returned as given.
+    """
+    if not path or origin is None or os.path.isabs(path):
+        return path
+    return os.path.join(os.path.dirname(os.path.abspath(origin)), path)
+
+
+# Like client-go, read a service account token file again about once a minute,
+# so a token the kubelet rotated is used before the old one expires. Unlike
+# client-go, a failed read also waits for the next interval, so a missing file
+# does not log on every request.
+TOKEN_FILE_RELOAD_INTERVAL = 60
+
+
+async def _read_token_file(path: str) -> str:
+    async with await anyio.open_file(path) as f:
+        return (await f.read()).strip()
+
+
+class KubeAuth(httpx.Auth):
     """Load kubernetes auth from kubeconfig, service account, or url."""
 
     def __init__(
@@ -34,6 +75,8 @@ class KubeAuth:
         self.client_key_file: Optional[PathType] = None
         self.server_ca_file: Optional[PathType] = None
         self.token: Optional[str] = None
+        self._token_file: Optional[str] = None
+        self._token_read_at: float = 0.0
         self._namespace: Optional[str] = namespace
         self.active_context: str = ""
         self.kubeconfig: KubeConfigSet
@@ -60,6 +103,11 @@ class KubeAuth:
             )
 
         self.__auth_lock: anyio.Lock = anyio.Lock()
+        # Temporary files holding inline kubeconfig TLS data. They are removed when
+        # they are replaced on reauthentication, and when this object is garbage
+        # collected or the interpreter exits.
+        self._temp_files: list[str] = []
+        weakref.finalize(self, _remove_files, self._temp_files)
 
     def __await__(self):
         async def f():
@@ -72,19 +120,43 @@ class KubeAuth:
         """Reauthenticate with the server."""
         logger.debug("Reloading credentials")
         async with self.__auth_lock:
-            self.server = ""
-            if self._url:
-                logger.debug("URL specified manually")
-                if self._kubeconfig_path_or_dict is not False:
-                    await self._load_kubeconfig()
-                self.server = self._url
-            else:
-                if self._kubeconfig_path_or_dict is not False:
-                    await self._load_kubeconfig()
-                if self._serviceaccount and not self.server:
-                    await self._load_service_account()
-            if not self.server:
-                raise ValueError("Unable to find valid credentials")
+            stale_files = self._temp_files.copy()
+            self._temp_files.clear()
+            try:
+                self.server = ""
+                self._token_file = None
+                if self._url:
+                    logger.debug("URL specified manually")
+                    if self._kubeconfig_path_or_dict is not False:
+                        await self._load_kubeconfig()
+                    self.server = self._url
+                else:
+                    if self._kubeconfig_path_or_dict is not False:
+                        await self._load_kubeconfig()
+                    if self._serviceaccount and not self.server:
+                        await self._load_service_account()
+                if not self.server:
+                    raise ValueError("Unable to find valid credentials")
+            finally:
+                # Keep any file that is still referenced, remove the ones that were replaced
+                in_use = {
+                    str(f)
+                    for f in (
+                        self.client_cert_file,
+                        self.client_key_file,
+                        self.server_ca_file,
+                    )
+                    if f
+                }
+                self._temp_files.extend(f for f in stale_files if f in in_use)
+                _remove_files([f for f in stale_files if f not in in_use])
+
+    async def _write_temp_file(self, data: bytes) -> str:
+        """Write data to a temporary file that is cleaned up with this object."""
+        async with NamedTemporaryFile(delete=False) as tmp:
+            self._temp_files.append(str(tmp))
+            await tmp.write_bytes(data)
+        return str(tmp)
 
     async def ssl_context(self):
         async with self.__auth_lock:
@@ -96,19 +168,50 @@ class KubeAuth:
             ):
                 # If no cert information is provided, fall back to default verification
                 return True
-            sslcontext = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            if self._insecure_skip_tls_verify:
-                sslcontext.check_hostname = False
-                sslcontext.verify_mode = ssl.CERT_NONE
-            if self.client_key_file and self.client_cert_file:
-                sslcontext.load_cert_chain(
-                    certfile=self.client_cert_file,
-                    keyfile=self.client_key_file,
-                    password=None,
-                )
-            if self.server_ca_file:
-                sslcontext.load_verify_locations(cafile=self.server_ca_file)
-            return sslcontext
+            # Loading the certificates reads and parses files, so it runs in a
+            # worker thread to keep the event loop free.
+            return await anyio.to_thread.run_sync(self._build_ssl_context)
+
+    def _build_ssl_context(self) -> ssl.SSLContext:
+        sslcontext = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        if self._insecure_skip_tls_verify:
+            sslcontext.check_hostname = False
+            sslcontext.verify_mode = ssl.CERT_NONE
+        if self.client_key_file and self.client_cert_file:
+            sslcontext.load_cert_chain(
+                certfile=self.client_cert_file,
+                keyfile=self.client_key_file,
+                password=None,
+            )
+        if self.server_ca_file:
+            sslcontext.load_verify_locations(cafile=self.server_ca_file)
+        return sslcontext
+
+    async def async_auth_flow(
+        self, request: httpx.Request
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        """Set the bearer token on each request, reading a token file again when due."""
+        if (
+            self._token_file
+            and time.monotonic() - self._token_read_at >= TOKEN_FILE_RELOAD_INTERVAL
+        ):
+            self._token_read_at = time.monotonic()
+            try:
+                token = await _read_token_file(self._token_file)
+            except OSError as e:
+                logger.warning(f"Unable to read token file, using last token: {e}")
+            else:
+                if not token:
+                    logger.warning(
+                        f"Read empty token from {self._token_file}, using last token"
+                    )
+                elif token != self.token:
+                    logger.debug("Found new token")
+                    self.token = token
+        # As in client-go, a header the caller set wins.
+        if self.token and "Authorization" not in request.headers:
+            request.headers["Authorization"] = f"Bearer {self.token}"
+        yield request
 
     @property
     def namespace(self) -> str:
@@ -166,6 +269,8 @@ class KubeAuth:
         self._cluster = self.kubeconfig.get_cluster(self._context["cluster"])
         self._user = self.kubeconfig.get_user(self._context["user"])
         self.server = self._cluster["server"]
+        cluster_path = self.kubeconfig.get_cluster_path(self._context["cluster"])
+        user_path = self.kubeconfig.get_user_path(self._context["user"])
 
         if (
             "insecure-skip-tls-verify" in self._cluster
@@ -176,6 +281,17 @@ class KubeAuth:
         if "tls-server-name" in self._cluster:
             self.tls_server_name = self._cluster["tls-server-name"]
 
+        if "certificate-authority" in self._cluster:
+            self.server_ca_file = _resolve_kubeconfig_path(
+                self._cluster["certificate-authority"], cluster_path
+            )
+        if "certificate-authority-data" in self._cluster:
+            if "-----" in self._cluster["certificate-authority-data"]:
+                ca_data = self._cluster["certificate-authority-data"].encode()
+            else:
+                ca_data = base64.b64decode(self._cluster["certificate-authority-data"])
+            self.server_ca_file = await self._write_temp_file(ca_data)
+
         if "exec" in self._user:
             if (
                 self._user["exec"]["apiVersion"]
@@ -185,11 +301,16 @@ class KubeAuth:
                     "client.authentication.k8s.io/v1alpha1 is not supported for exec auth"
                 )
             command = self._user["exec"]["command"]
+            # Like client-go, resolve only a command with a path separator,
+            # so a bare command name is still looked up on PATH.
+            if os.sep in command:
+                command = _resolve_kubeconfig_path(command, user_path)
             args = self._user["exec"].get("args") or []
             env = os.environ.copy()
             env.update(
                 **{e["name"]: e["value"] for e in self._user["exec"].get("env") or []}
             )
+            env["KUBERNETES_EXEC_INFO"] = json.dumps(await self._exec_info())
             data = json.loads(await check_output(command, *args, env=env))["status"]
             if "token" in data:
                 self._user["token"] = data["token"]
@@ -200,61 +321,44 @@ class KubeAuth:
                 raise KeyError(f"Did not find credentials in {command} output.")
 
         if "client-key" in self._user:
-            client_key_path = anyio.Path(self._user["client-key"])
-            if await client_key_path.exists():
-                self.client_key_file = self._user["client-key"]
-            else:
-                self.client_key_file = (
-                    anyio.Path(self.kubeconfig.get_path(self._use_context)).parent
-                    / client_key_path
-                )
+            self.client_key_file = _resolve_kubeconfig_path(
+                self._user["client-key"], user_path
+            )
         if "client-key-data" in self._user:
-            async with NamedTemporaryFile(delete=False) as key_file:
-                if "-----" in self._user["client-key-data"]:
-                    key_data = self._user["client-key-data"].encode()
-                else:
-                    key_data = base64.b64decode(self._user["client-key-data"])
-                await key_file.write_bytes(key_data)
-                self.client_key_file = str(key_file)
+            if "-----" in self._user["client-key-data"]:
+                key_data = self._user["client-key-data"].encode()
+            else:
+                key_data = base64.b64decode(self._user["client-key-data"])
+            self.client_key_file = await self._write_temp_file(key_data)
         if "client-certificate" in self._user:
-            client_cert_path = anyio.Path(self._user["client-certificate"])
-            if await client_cert_path.exists():
-                self.client_cert_file = self._user["client-certificate"]
-            else:
-                self.client_cert_file = (
-                    anyio.Path(self.kubeconfig.get_path(self._use_context)).parent
-                    / client_cert_path
-                )
+            self.client_cert_file = _resolve_kubeconfig_path(
+                self._user["client-certificate"], user_path
+            )
         if "client-certificate-data" in self._user:
-            async with NamedTemporaryFile(delete=False) as cert_file:
-                if "-----" in self._user["client-certificate-data"]:
-                    cert_data = self._user["client-certificate-data"].encode()
-                else:
-                    cert_data = base64.b64decode(self._user["client-certificate-data"])
-                await cert_file.write_bytes(cert_data)
-                self.client_cert_file = str(cert_file)
-        if "certificate-authority" in self._cluster:
-            server_ca_path = anyio.Path(self._cluster["certificate-authority"])
-            if await server_ca_path.exists():
-                self.server_ca_file = self._cluster["certificate-authority"]
+            if "-----" in self._user["client-certificate-data"]:
+                cert_data = self._user["client-certificate-data"].encode()
             else:
-                self.server_ca_file = (
-                    anyio.Path(self.kubeconfig.get_path(self._use_context)).parent
-                    / server_ca_path
-                )
-        if "certificate-authority-data" in self._cluster:
-            async with NamedTemporaryFile(delete=False) as ca_file:
-                if "-----" in self._cluster["certificate-authority-data"]:
-                    ca_data = self._cluster["certificate-authority-data"].encode()
-                else:
-                    ca_data = base64.b64decode(
-                        self._cluster["certificate-authority-data"]
-                    )
-
-                await ca_file.write_bytes(ca_data)
-                self.server_ca_file = str(ca_file)
+                cert_data = base64.b64decode(self._user["client-certificate-data"])
+            self.client_cert_file = await self._write_temp_file(cert_data)
         if "token" in self._user:
             self.token = self._user["token"]
+        if self._user.get("tokenFile"):
+            # Like client-go, a readable tokenFile takes precedence over token.
+            # The file is read again on each reauthentication, so a rotated
+            # token is picked up after a 401. If the file cannot be read, use
+            # token: client-go uses the last token it read, but kr8s mostly
+            # reauthenticates because the server refused that token.
+            token_file = _resolve_kubeconfig_path(self._user["tokenFile"], user_path)
+            try:
+                async with await anyio.open_file(token_file) as f:
+                    token = (await f.read()).strip()
+                if not token:
+                    raise ValueError(f"Read empty token from file {token_file}")
+                self.token = token
+            except (OSError, ValueError) as e:
+                if not self._user.get("token"):
+                    raise
+                logger.warning("Unable to read token file, using token: %s", e)
         if "username" in self._user or "password" in self._user:
             raise ValueError(
                 "username/password authentication was removed in Kubernetes 1.19, "
@@ -269,6 +373,41 @@ class KubeAuth:
             # TODO: Handle refreshing OIDC token if missing or expired
             self.token = self._user["auth-provider"]["config"]["id-token"]
 
+    async def _exec_info(self) -> dict:
+        """Build the ExecCredential that client-go passes to an exec plugin.
+
+        kr8s captures the plugin's output, so it cannot prompt the user;
+        ``interactive`` is always false.
+        """
+        spec: dict = {"interactive": False}
+        if self._user["exec"].get("provideClusterInfo"):
+            cluster: dict = {"server": self._url or self._cluster["server"]}
+            if self._cluster.get("tls-server-name"):
+                cluster["tls-server-name"] = self._cluster["tls-server-name"]
+            if self._cluster.get("insecure-skip-tls-verify"):
+                cluster["insecure-skip-tls-verify"] = True
+            if self.server_ca_file:
+                ca_data = await anyio.Path(self.server_ca_file).read_bytes()
+                if ca_data:
+                    cluster["certificate-authority-data"] = base64.b64encode(
+                        ca_data
+                    ).decode()
+            if self._cluster.get("proxy-url"):
+                cluster["proxy-url"] = self._cluster["proxy-url"]
+            if self._cluster.get("disable-compression"):
+                cluster["disable-compression"] = True
+            # client-go always sends "config", as null without the extension.
+            cluster["config"] = None
+            for extension in self._cluster.get("extensions") or []:
+                if extension["name"] == "client.authentication.k8s.io/exec":
+                    cluster["config"] = extension["extension"]
+            spec["cluster"] = cluster
+        return {
+            "apiVersion": self._user["exec"]["apiVersion"],
+            "kind": "ExecCredential",
+            "spec": spec,
+        }
+
     async def _load_service_account(self) -> None:
         """Load credentials from service account."""
         logger.debug("Loading service account")
@@ -279,20 +418,27 @@ class KubeAuth:
             os.environ.get("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc"),
             os.environ.get("KUBERNETES_SERVICE_PORT", "443"),
         )
-        async with await anyio.open_file(
-            os.path.join(self._serviceaccount, "token")
-        ) as f:
-            old_token = self.token
-            self.token = await f.read()
-            if old_token != self.token:
-                logger.debug("Found new token")
+        token_file = os.path.join(self._serviceaccount, "token")
+        old_token = self.token
+        self.token = await _read_token_file(token_file)
+        if old_token != self.token:
+            logger.debug("Found new token")
+        self._token_file = token_file
+        self._token_read_at = time.monotonic()
         self.server_ca_file = os.path.join(self._serviceaccount, "ca.crt")
         # Skip the namespace getter to check if the value is still the default
         if self._namespace is None:
-            async with await anyio.open_file(
-                os.path.join(self._serviceaccount, "namespace")
-            ) as f:
-                self.namespace = await f.read()
+            # Follow client-go: POD_NAMESPACE wins, then the file, then "default"
+            if pod_namespace := os.environ.get("POD_NAMESPACE"):
+                self.namespace = pod_namespace
+            else:
+                with contextlib.suppress(OSError):
+                    async with await anyio.open_file(
+                        os.path.join(self._serviceaccount, "namespace")
+                    ) as f:
+                        namespace = (await f.read()).strip()
+                    if namespace:
+                        self.namespace = namespace
 
     @staticmethod
     def _format_server_address(host, port):

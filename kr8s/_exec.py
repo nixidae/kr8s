@@ -19,7 +19,7 @@ STDERR_CHANNEL: int = 2
 ERROR_CHANNEL: int = 3
 RESIZE_CHANNEL: int = 4
 CLOSE_CHANNEL: int = 255
-EXEC_PROTOCOL: str = "v4.channel.k8s.io"
+EXEC_PROTOCOLS: tuple[str, ...] = ("v5.channel.k8s.io", "v4.channel.k8s.io")
 
 
 class Exec:
@@ -50,6 +50,7 @@ class Exec:
         self.stdout = b""
         self.stderr = b""
         self.returncode: int
+        self.error: str | None = None
         self.check = check
 
     @asynccontextmanager
@@ -60,7 +61,7 @@ class Exec:
         async with self._resource.api.open_websocket(
             version=self._resource.version,
             url=f"{self._resource.endpoint}/{self._resource.name}/exec",
-            subprotocols=(EXEC_PROTOCOL,),
+            subprotocols=EXEC_PROTOCOLS,
             namespace=self._resource.namespace,
             params={
                 "command": self.args,
@@ -70,17 +71,17 @@ class Exec:
                 "stdin": "true" if self._stdin is not None else "false",
             },
         ) as ws:
-            if self._stdin:
+            if self._stdin is not None:
                 if ws.subprotocol != "v5.channel.k8s.io":
                     raise ExecError(
                         "Stdin is not supported with protocol "
                         f"{ws.subprotocol}, only with v5.channel.k8s.io"
                     )
                 if isinstance(self._stdin, str):
-                    await ws.send_bytes(STDIN_CHANNEL.to_bytes() + self._stdin.encode())  # type: ignore
+                    await ws.send_bytes(bytes([STDIN_CHANNEL]) + self._stdin.encode())
                 else:
-                    await ws.send_bytes(STDIN_CHANNEL.to_bytes() + self._stdin.read())  # type: ignore
-                await ws.send_bytes(CLOSE_CHANNEL.to_bytes() + STDIN_CHANNEL.to_bytes())  # type: ignore
+                    await ws.send_bytes(bytes([STDIN_CHANNEL]) + self._stdin.read())
+                await ws.send_bytes(bytes([CLOSE_CHANNEL, STDIN_CHANNEL]))
             while True:
                 message = await ws.receive_bytes(timeout=self._timeout)
                 channel, message = int(message[0]), message[1:]
@@ -101,15 +102,14 @@ class Exec:
                             self.returncode = 0
                             break
                         # Extract return code from details
-                        if "details" in error and "causes" in error["details"]:
-                            for cause in error["details"]["causes"]:
-                                if "reason" in cause and cause["reason"] == "ExitCode":
-                                    self.returncode = int(cause["message"])
-                                    break
-                        else:
-                            self.returncode = 1
+                        self.returncode = 1
+                        for cause in error.get("details", {}).get("causes", []):
+                            if cause.get("reason") == "ExitCode":
+                                self.returncode = int(cause["message"])
+                                break
+                        self.error = error["message"]
                         if self.check:
-                            raise ExecError(error["message"])
+                            raise ExecError(self.error)
                         break
                     else:
                         raise ExecError(
@@ -126,6 +126,7 @@ class Exec:
             stdout=self.stdout,
             stderr=self.stderr,
             returncode=self.returncode,
+            error=self.error,
         )
 
 
@@ -134,13 +135,25 @@ class CompletedExec:
     """Result of an Exec command.
 
     Similar to subprocess.CompletedProcess.
+
+    Attributes:
+        args: The command that was run.
+        stdout: What the command wrote to stdout, if captured.
+        stderr: What the command wrote to stderr, if captured.
+        returncode: The exit status of the command.
+        error: The message the API server sent with a failure, such as why
+            the command could not start. ``None`` when the command succeeded.
     """
 
     args: str | list[str]
     stdout: bytes
     stderr: bytes
     returncode: int
+    error: str | None = None
 
     def check_returncode(self) -> None:
         if self.returncode != 0:
-            raise ExecError(f"Command {self.args} exited with status {self.returncode}")
+            message = f"Command {self.args} exited with status {self.returncode}"
+            if self.error:
+                message = f"{message}: {self.error}"
+            raise ExecError(message)

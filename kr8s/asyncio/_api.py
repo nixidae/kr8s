@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: BSD 3-Clause License
 import asyncio
 import threading
-from typing import Optional
+from typing import Optional, Union
+
+import httpx
 
 from kr8s._api import Api as _AsyncApi
 from kr8s._api import hash_kwargs
@@ -16,6 +18,9 @@ async def api(
     namespace: Optional[str] = None,
     context: Optional[str] = None,
     _asyncio: bool = True,
+    *,
+    field_manager: Optional[str] = None,
+    timeout: Optional[Union[float, httpx.Timeout]] = None,
 ) -> _AsyncApi:
     """Create a `kr8s.asyncio.Api` object for interacting with the Kubernetes API.
 
@@ -27,6 +32,9 @@ async def api(
         serviceaccount: The path of a service account to use
         namespace: The namespace to use
         context: The context to use
+        field_manager: The field manager to use for server-side apply operations
+        timeout: Seconds, or an :class:`httpx.Timeout`, before a request gives up.
+            ``None`` waits forever. Watches always wait forever.
 
     Returns:
         kr8s.asyncio.Api: The API object
@@ -71,4 +79,6 @@ async def api(
         serviceaccount=serviceaccount,
         namespace=namespace,
         context=context,
+        field_manager=field_manager,
+        timeout=timeout,
     )

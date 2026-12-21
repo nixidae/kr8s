@@ -113,6 +113,17 @@ pod = Pod.gen(name="example-1", image="nginx:latest")
 pod.create()
 ```
 
+### Create or Update a ConfigMap
+
+Create or update resources with `apply`, just like `kubectl apply`.
+
+```python
+from kr8s.objects import ConfigMap
+
+cm = ConfigMap({"metadata": {"name": "my-configmap"}, "data": {"key": "value"}})
+cm.apply()
+```
+
 ### Cordon a Node
 
 Cordon a Node to mark it as unschedulable.
@@ -150,7 +161,7 @@ pod = Pod.get("my-pod")
 pf = pod.portforward(remote_port=1234, local_port=5678)
 
 # Starts the port forward in a background thread
-pf.start()
+port = pf.start()
 
 # Your other code goes here
 

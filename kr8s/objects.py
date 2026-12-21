@@ -18,7 +18,7 @@ import httpx
 
 from ._async_utils import as_sync_func, as_sync_generator
 from ._exec import CompletedExec
-from ._objects import APIObjectSyncMixin
+from ._objects import APIObjectSyncMixin, _RolloutMixin
 from ._objects import (
     Binding as _Binding,
 )
@@ -189,8 +189,25 @@ class Node(APIObjectSyncMixin, _Node):
     def uncordon(self):
         return as_sync_func(self.async_uncordon)()
 
-    def taint(self, key, value, *, effect):
-        return as_sync_func(self.async_taint)(key, value, effect=effect)
+    def taint(self, key, value=None, *, effect, overwrite=False):
+        return as_sync_func(self.async_taint)(
+            key, value, effect=effect, overwrite=overwrite
+        )
+
+    def drain(  # type: ignore[override]
+        self,
+        timeout=None,
+        grace_period=None,
+        *,
+        force=False,
+        delete_emptydir_data=False,
+    ) -> None:
+        return as_sync_func(self.async_drain)(
+            timeout=timeout,
+            grace_period=grace_period,
+            force=force,
+            delete_emptydir_data=delete_emptydir_data,
+        )
 
 
 class PersistentVolume(APIObjectSyncMixin, _PersistentVolume):
@@ -204,6 +221,9 @@ class PersistentVolumeClaim(APIObjectSyncMixin, _PersistentVolumeClaim):
 class Pod(APIObjectSyncMixin, _Pod):
     def ready(self) -> bool:  # type: ignore[override]
         return as_sync_func(self.async_ready)()
+
+    def evict(self, grace_period=None) -> None:  # type: ignore[override]
+        return as_sync_func(self.async_evict)(grace_period=grace_period)
 
     def logs(  # type: ignore[override]
         self,
@@ -338,9 +358,16 @@ class Service(APIObjectSyncMixin, _Service):
         return as_sync_func(self.async_ready)()
 
     def portforward(
-        self, remote_port, local_port="match", address="127.0.0.1"
+        self,
+        remote_port,
+        local_port="match",
+        address="127.0.0.1",
+        *,
+        map_service_port=False,
     ) -> PortForward:
-        pf = super().portforward(remote_port, local_port, address)
+        pf = super().portforward(
+            remote_port, local_port, address, map_service_port=map_service_port
+        )
         assert isinstance(pf, PortForward)
         return pf
 
@@ -349,11 +376,25 @@ class ControllerRevision(APIObjectSyncMixin, _ControllerRevision):
     __doc__ = _ControllerRevision.__doc__
 
 
-class DaemonSet(APIObjectSyncMixin, _DaemonSet):
+class _RolloutSyncMixin(APIObjectSyncMixin, _RolloutMixin):
+    def rolled_out(self) -> bool:  # type: ignore[override]
+        return as_sync_func(self.async_rolled_out)()
+
+    def wait_rolled_out(self, timeout=None) -> None:  # type: ignore[override]
+        return as_sync_func(self.async_wait_rolled_out)(timeout=timeout)
+
+    def restart(self) -> None:  # type: ignore[override]
+        return as_sync_func(self.async_restart)()
+
+
+class DaemonSet(_RolloutSyncMixin, _DaemonSet):
     __doc__ = _DaemonSet.__doc__
 
 
-class Deployment(APIObjectSyncMixin, _Deployment):
+class Deployment(_RolloutSyncMixin, _Deployment):
+
+    def ready_pods(self) -> list[Pod]:  # type: ignore[override]
+        return cast(list[Pod], as_sync_func(self.async_ready_pods)())
 
     def pods(self) -> list[Pod]:  # type: ignore[override]
         return cast(list[Pod], as_sync_func(self.async_pods)())
@@ -366,7 +407,7 @@ class ReplicaSet(APIObjectSyncMixin, _ReplicaSet):
     __doc__ = _ReplicaSet.__doc__
 
 
-class StatefulSet(APIObjectSyncMixin, _StatefulSet):
+class StatefulSet(_RolloutSyncMixin, _StatefulSet):
     __doc__ = _StatefulSet.__doc__
 
 
@@ -489,6 +530,10 @@ def objects_from_files(
     recursive: bool = False,
 ) -> list[APIObject]:
     """Create APIObjects from Kubernetes resource files.
+
+    In a directory, only files that end in ``.json``, ``.yaml`` or ``.yml``
+    are read, in name order, as ``kubectl apply -f`` does. A list document,
+    such as the output of ``kubectl get -o yaml``, gives one object per item.
 
     Args:
         path: A path to a Kubernetes resource file or directory of resource files.

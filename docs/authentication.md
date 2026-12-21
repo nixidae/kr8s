@@ -29,10 +29,16 @@ Lookup order:
 - `~/.kube/config` (or the path set by the `KUBECONFIG` environment variable)
 - `/var/run/secrets/kubernetes.io/serviceaccount`
 
+When merging multiple kubeconfig files, the first definition of each named cluster,
+user, or context takes precedence, following the
+[Kubernetes merge rules](https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/#merging-kubeconfig-files).
+Later definitions of the same name do not override or add fields to that entry.
+
 When reading from a kube config file the following authentication methods are supported:
 
 - Client certificate
 - Token
+- Token file (read again when the API server answers 401 or 403)
 - Exec
 - OIDC
 
@@ -162,6 +168,8 @@ client = await kr8s.asyncio.api(context="foo-context")
 ### Service Account
 
 When running inside a Pod with a service account, credentials will be mounted into `/var/run/secrets/kubernetes.io/serviceaccount` so `kr8s` will also check there. However you can specify an alternate path if you know that service account style credentials are stored elsewhere.
+
+With service account credentials the default namespace comes from the `POD_NAMESPACE` environment variable if it is set, otherwise from the `namespace` file in the service account directory, otherwise `default`. An explicit `namespace` argument overrides all of these.
 
 `````{tab-set}
 

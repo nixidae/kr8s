@@ -1,10 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import base64
+import gc
+import json
 import os
 import ssl
+import subprocess
 import sys
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -13,7 +17,7 @@ import yaml
 
 import kr8s
 from kr8s._async_utils import anext
-from kr8s._auth import KubeAuth
+from kr8s._auth import TOKEN_FILE_RELOAD_INTERVAL, KubeAuth
 from kr8s._config import KubeConfig
 from kr8s._testutils import set_env, unset_env
 
@@ -269,6 +273,25 @@ async def test_no_current_context_and_no_explicit_context(
         await kr8s.asyncio.api(kubeconfig=kubeconfig_path)
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="Multiple kubeconfig paths are not supported on Windows"
+)
+@pytest.mark.parametrize("first", ["creds", "unset", "empty"])
+@pytest.mark.parametrize(
+    "context,server,namespace",
+    [(None, "https://main.invalid", "a"), ("other", "https://other.invalid", "b")],
+)
+async def test_kubeconfig_current_context_from_later_file(
+    split_kubeconfig, first, context, server, namespace
+):
+    kubeconfig = f"{split_kubeconfig[first]}:{split_kubeconfig['main']}"
+    auth = await KubeAuth(kubeconfig=kubeconfig, context=context)
+    assert auth.active_context == (context or "main")
+    assert auth.server == server
+    assert auth.namespace == namespace
+    assert auth.token == "main"
+
+
 async def test_default_service_account(k8s_cluster):
     api = await kr8s.asyncio.api(kubeconfig=k8s_cluster.kubeconfig_path)
     assert (
@@ -341,6 +364,52 @@ async def test_service_account(serviceaccount, k8s_token):
     (serviceaccount / "token").write_text(k8s_token)
 
 
+async def test_service_account_token_file_reload(
+    k8s_cluster, serviceaccount, k8s_token
+):
+    api = await kr8s.asyncio.api(
+        serviceaccount=serviceaccount, kubeconfig="/no/file/here"
+    )
+    token_file = Path(serviceaccount) / "token"
+
+    async def sent_token():
+        async with api.call_api("GET", version="", base="/version") as response:
+            return response.request.headers["Authorization"]
+
+    assert await sent_token() == f"Bearer {k8s_token}"
+
+    # As in client-go, a header the caller sets wins
+    async with api.call_api(
+        "GET",
+        version="",
+        base="/version",
+        headers={"Authorization": "Bearer from-caller"},
+        raise_for_status=False,
+    ) as response:
+        assert response.request.headers["Authorization"] == "Bearer from-caller"
+
+    # The kubelet rotates the token, the old one stays valid
+    new_token = k8s_cluster.kubectl("create", "token", "pytest")
+    assert new_token != k8s_token
+    token_file.write_text(f"{new_token}\n")
+
+    # Within the interval the file is not read again
+    assert await sent_token() == f"Bearer {k8s_token}"
+
+    # After the interval the next request sends the new token
+    api.auth._token_read_at -= TOKEN_FILE_RELOAD_INTERVAL
+    assert await sent_token() == f"Bearer {new_token}"
+    assert api.auth.token == new_token
+
+    # If the file is empty or cannot be read, keep the last token
+    token_file.write_text("")
+    api.auth._token_read_at -= TOKEN_FILE_RELOAD_INTERVAL
+    assert await sent_token() == f"Bearer {new_token}"
+    token_file.unlink()
+    api.auth._token_read_at -= TOKEN_FILE_RELOAD_INTERVAL
+    assert await sent_token() == f"Bearer {new_token}"
+
+
 async def test_service_account_dns_fallback_no_env_vars(serviceaccount, k8s_token):
     """When KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are not set,
     _load_service_account should fall back to kubernetes.default.svc:443."""
@@ -369,6 +438,70 @@ async def test_service_account_dns_fallback_only_port_set(serviceaccount):
 
     port = os.environ["KUBERNETES_SERVICE_PORT"]
     assert auth.server == f"https://kubernetes.default.svc:{port}"
+
+
+@pytest.fixture
+def offline_serviceaccount(tmp_path):
+    (tmp_path / "token").write_text("abc123")
+    with unset_env("POD_NAMESPACE"):
+        yield tmp_path
+
+
+async def test_service_account_namespace_strips_whitespace(offline_serviceaccount):
+    (offline_serviceaccount / "namespace").write_text("foo\n")
+    auth = KubeAuth(
+        serviceaccount=str(offline_serviceaccount), kubeconfig="/no/file/here"
+    )
+    await auth._load_service_account()
+    assert auth.namespace == "foo"
+
+
+async def test_service_account_namespace_blank_file(offline_serviceaccount):
+    (offline_serviceaccount / "namespace").write_text(" \n")
+    auth = KubeAuth(
+        serviceaccount=str(offline_serviceaccount), kubeconfig="/no/file/here"
+    )
+    await auth._load_service_account()
+    assert auth.namespace == "default"
+
+
+async def test_service_account_namespace_missing_file(offline_serviceaccount):
+    auth = KubeAuth(
+        serviceaccount=str(offline_serviceaccount), kubeconfig="/no/file/here"
+    )
+    await auth._load_service_account()
+    assert auth.namespace == "default"
+
+
+async def test_service_account_pod_namespace_env(offline_serviceaccount):
+    (offline_serviceaccount / "namespace").write_text("foo")
+    with set_env(POD_NAMESPACE="bar"):
+        auth = KubeAuth(
+            serviceaccount=str(offline_serviceaccount), kubeconfig="/no/file/here"
+        )
+        await auth._load_service_account()
+    assert auth.namespace == "bar"
+
+
+async def test_service_account_explicit_namespace_wins(offline_serviceaccount):
+    (offline_serviceaccount / "namespace").write_text("foo")
+    with set_env(POD_NAMESPACE="bar"):
+        auth = KubeAuth(
+            serviceaccount=str(offline_serviceaccount),
+            kubeconfig="/no/file/here",
+            namespace="baz",
+        )
+        await auth._load_service_account()
+    assert auth.namespace == "baz"
+
+
+async def test_service_account_pod_namespace_env_api(serviceaccount):
+    with set_env(POD_NAMESPACE="kube-system"):
+        api = await kr8s.asyncio.api(
+            serviceaccount=serviceaccount, kubeconfig="/no/file/here"
+        )
+    assert api.namespace == "kube-system"
+    assert await anext(api.get("pods"))
 
 
 async def test_service_account_with_kubeconfig_namespace(serviceaccount):
@@ -412,10 +545,135 @@ async def test_exec(kubeconfig_with_exec):
     assert api.auth.server_ca_file
 
 
+def _exec_info_kubeconfig(tmp_path, cluster, provide_cluster_info):
+    """Write a kubeconfig whose exec plugin records KUBERNETES_EXEC_INFO."""
+    script = tmp_path / "plugin.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "with open(sys.argv[1], 'w') as f:\n"
+        "    f.write(os.environ['KUBERNETES_EXEC_INFO'])\n"
+        "print(json.dumps({'apiVersion': 'client.authentication.k8s.io/v1',"
+        " 'kind': 'ExecCredential', 'status': {'token': 'abc'}}))\n"
+    )
+    exec_config = {
+        "apiVersion": "client.authentication.k8s.io/v1",
+        "command": sys.executable,
+        "args": [str(script), str(tmp_path / "exec-info.json")],
+        "env": [{"name": "KUBERNETES_EXEC_INFO", "value": "overridden"}],
+    }
+    if provide_cluster_info:
+        exec_config["provideClusterInfo"] = True
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "v1",
+                "kind": "Config",
+                "current-context": "ctx",
+                "contexts": [{"name": "ctx", "context": {"cluster": "c", "user": "u"}}],
+                "clusters": [{"name": "c", "cluster": cluster}],
+                "users": [{"name": "u", "user": {"exec": exec_config}}],
+            }
+        )
+    )
+    return kubeconfig
+
+
+async def test_exec_info_without_cluster_info(tmp_path):
+    cluster = {"server": "https://exec-info.invalid:6443"}
+    kubeconfig = _exec_info_kubeconfig(tmp_path, cluster, provide_cluster_info=False)
+    auth = await KubeAuth(kubeconfig=kubeconfig)
+    assert auth.token == "abc"
+    assert json.loads((tmp_path / "exec-info.json").read_text()) == {
+        "apiVersion": "client.authentication.k8s.io/v1",
+        "kind": "ExecCredential",
+        "spec": {"interactive": False},
+    }
+
+
+async def test_exec_info_with_cluster_info(tmp_path):
+    ca_data = base64.b64encode(b"not a real CA").decode()
+    cluster = {
+        "server": "https://exec-info.invalid:6443",
+        "tls-server-name": "kubernetes",
+        "insecure-skip-tls-verify": True,
+        "certificate-authority-data": ca_data,
+        "proxy-url": "http://proxy.invalid:3128",
+        "disable-compression": True,
+        "extensions": [
+            {"name": "other", "extension": {"ignored": True}},
+            {
+                "name": "client.authentication.k8s.io/exec",
+                "extension": {"audience": "06e3fbd18de8"},
+            },
+        ],
+    }
+    kubeconfig = _exec_info_kubeconfig(tmp_path, cluster, provide_cluster_info=True)
+    auth = await KubeAuth(kubeconfig=kubeconfig)
+    assert auth.token == "abc"
+    assert json.loads((tmp_path / "exec-info.json").read_text()) == {
+        "apiVersion": "client.authentication.k8s.io/v1",
+        "kind": "ExecCredential",
+        "spec": {
+            "interactive": False,
+            "cluster": {
+                "server": "https://exec-info.invalid:6443",
+                "tls-server-name": "kubernetes",
+                "insecure-skip-tls-verify": True,
+                "certificate-authority-data": ca_data,
+                "proxy-url": "http://proxy.invalid:3128",
+                "disable-compression": True,
+                "config": {"audience": "06e3fbd18de8"},
+            },
+        },
+    }
+
+    await KubeAuth(kubeconfig=kubeconfig, url="https://override.invalid:6443")
+    exec_info = json.loads((tmp_path / "exec-info.json").read_text())
+    assert exec_info["spec"]["cluster"]["server"] == "https://override.invalid:6443"
+
+
+@pytest.mark.parametrize("source", ["file", "pem-data"])
+async def test_exec_info_ca(tmp_path, source):
+    pem = "-----BEGIN CERTIFICATE-----\nnot a real CA\n-----END CERTIFICATE-----\n"
+    cluster = {"server": "https://exec-info.invalid:6443"}
+    if source == "file":
+        (tmp_path / "ca.crt").write_text(pem)
+        cluster["certificate-authority"] = str(tmp_path / "ca.crt")
+    else:
+        cluster["certificate-authority-data"] = pem
+    kubeconfig = _exec_info_kubeconfig(tmp_path, cluster, provide_cluster_info=True)
+    await KubeAuth(kubeconfig=kubeconfig)
+    exec_info = json.loads((tmp_path / "exec-info.json").read_text())
+    assert exec_info["spec"]["cluster"] == {
+        "server": "https://exec-info.invalid:6443",
+        "certificate-authority-data": base64.b64encode(pem.encode()).decode(),
+        "config": None,
+    }
+
+
 async def test_token(kubeconfig_with_token):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_token)
     assert await api.whoami() == "system:serviceaccount:default:pytest"
     assert await anext(api.get("pods", namespace=kr8s.ALL))
+
+
+async def test_whoami_without_permissions(k8s_cluster, ns):
+    k8s_cluster.kubectl("create", "serviceaccount", "nobody", "-n", ns)
+    token = k8s_cluster.kubectl("create", "token", "nobody", "-n", ns)
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    kubeconfig["users"][0]["user"] = {"token": token}
+    api = await kr8s.asyncio.api(kubeconfig=kubeconfig)
+    assert await api.whoami() == f"system:serviceaccount:{ns}:nobody"
+
+
+async def test_token_set_by_auth_flow(kubeconfig_with_token):
+    # A fixed header on the session would win over the auth flow, and a token
+    # file would then never be read again.
+    api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_token)
+    assert await api.whoami() == "system:serviceaccount:default:pytest"
+    assert api._session
+    assert "Authorization" not in api._session.headers
 
 
 async def test_tls_skip_verify(kubeconfig_with_tls_skip_verify):
@@ -434,6 +692,211 @@ async def test_certs_on_disk(kubeconfig_with_certs_on_disk, absolute):
         assert await anext(api.get("pods", namespace=kr8s.ALL))
 
 
+def write_split_kubeconfig(tmp_path, cluster, user, context_in="first"):
+    """Write a cluster and a user to two kubeconfig files in two directories."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    configs = {}
+    for d in (first, second):
+        d.mkdir()
+        configs[d.name] = {"apiVersion": "v1", "kind": "Config"}
+    configs["first"]["clusters"] = [{"name": "c", "cluster": cluster}]
+    configs["second"]["users"] = [{"name": "u", "user": user}]
+    configs[context_in]["contexts"] = [
+        {"name": "ctx", "context": {"cluster": "c", "user": "u"}}
+    ]
+    configs[context_in]["current-context"] = "ctx"
+    for d in (first, second):
+        (d / "config").write_text(yaml.safe_dump(configs[d.name]))
+    return first, second
+
+
+@pytest.mark.parametrize("decoys", [True, False])
+async def test_relative_paths_resolve_against_defining_file(
+    tmp_path, monkeypatch, decoys
+):
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid", "certificate-authority": "ca.crt"},
+        user={
+            "client-certificate": os.path.join("certs", "client.crt"),
+            "client-key": "client.key",
+        },
+    )
+    cwd = tmp_path / "cwd"
+    (cwd / "certs").mkdir(parents=True)
+    if decoys:
+        for name in ("ca.crt", os.path.join("certs", "client.crt"), "client.key"):
+            (cwd / name).write_text("decoy")
+    monkeypatch.chdir(cwd)
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+
+    assert str(auth.server_ca_file) == str(first / "ca.crt")
+    assert str(auth.client_cert_file) == str(second / "certs" / "client.crt")
+    assert str(auth.client_key_file) == str(second / "client.key")
+
+
+async def test_relative_paths_use_first_definition(tmp_path):
+    user = {"client-certificate": "client.crt", "client-key": "client.key"}
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid"},
+        user=user,
+        context_in="second",
+    )
+    first_config = yaml.safe_load((first / "config").read_text())
+    first_config["users"] = [{"name": "u", "user": user}]
+    first_config["current-context"] = "ctx"
+    (first / "config").write_text(yaml.safe_dump(first_config))
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+
+    assert str(auth.client_cert_file) == str(first / "client.crt")
+    assert str(auth.client_key_file) == str(first / "client.key")
+
+
+async def test_relative_paths_absolute_and_dict(tmp_path):
+    ca = str(tmp_path / "ca.crt")
+    auth = await KubeAuth(
+        kubeconfig={
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [
+                {
+                    "name": "c",
+                    "cluster": {
+                        "server": "https://c.invalid",
+                        "certificate-authority": ca,
+                    },
+                }
+            ],
+            "users": [{"name": "u", "user": {"client-key": "client.key"}}],
+            "contexts": [{"name": "ctx", "context": {"cluster": "c", "user": "u"}}],
+            "current-context": "ctx",
+        }
+    )
+    assert auth.server_ca_file == ca
+    assert auth.client_key_file == "client.key"
+
+
+def write_token_command(path, token):
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        f"print(json.dumps({{'status': {{'token': {token!r}}}}}))\n"
+    )
+    path.chmod(0o755)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec commands are shebang scripts")
+async def test_exec_command_resolves_against_defining_file(tmp_path, monkeypatch):
+    command = os.path.join(".", "token")
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid"},
+        user={
+            "exec": {
+                "apiVersion": "client.authentication.k8s.io/v1beta1",
+                "command": command,
+            }
+        },
+    )
+    write_token_command(second / "token", "from-kubeconfig-dir")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    write_token_command(cwd / "token", "from-cwd")
+    monkeypatch.chdir(cwd)
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+
+    assert auth.token == "from-kubeconfig-dir"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec commands are shebang scripts")
+async def test_exec_bare_command_uses_path(tmp_path, monkeypatch):
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid"},
+        user={
+            "exec": {
+                "apiVersion": "client.authentication.k8s.io/v1beta1",
+                "command": "kr8s-test-token",
+            }
+        },
+    )
+    write_token_command(second / "kr8s-test-token", "from-kubeconfig-dir")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    write_token_command(bin_dir / "kr8s-test-token", "from-path")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+
+    assert auth.token == "from-path"
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+async def test_token_file(k8s_cluster, k8s_token, tmp_path, monkeypatch, absolute):
+    (tmp_path / "token").write_text(f"{k8s_token}\n")
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    kubeconfig["users"][0]["user"] = {
+        "tokenFile": str(tmp_path / "token") if absolute else "token"
+    }
+    (tmp_path / "config").write_text(yaml.safe_dump(kubeconfig))
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    api = await kr8s.asyncio.api(kubeconfig=str(tmp_path / "config"))
+    assert await api.whoami() == "system:serviceaccount:default:pytest"
+
+
+async def test_token_file_precedence_and_rotation(tmp_path):
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid"},
+        user={"token": "inline", "tokenFile": "token"},
+    )
+    token_file = second / "token"
+    token_file.write_text("from-file\n")
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+    assert auth.token == "from-file"
+
+    token_file.write_text("rotated")
+    await auth.reauthenticate()
+    assert auth.token == "rotated"
+
+    token_file.unlink()
+    await auth.reauthenticate()
+    assert auth.token == "inline"
+
+
+@pytest.mark.parametrize(
+    "user", [{"tokenFile": "token"}, {"token": "", "tokenFile": "token"}]
+)
+async def test_token_file_unreadable(tmp_path, user):
+    first, second = write_split_kubeconfig(
+        tmp_path, cluster={"server": "https://c.invalid"}, user=user
+    )
+    kubeconfig = f"{first / 'config'}:{second / 'config'}"
+    with pytest.raises(FileNotFoundError):
+        await KubeAuth(kubeconfig=kubeconfig)
+
+    (second / "token").write_text("\n")
+    with pytest.raises(ValueError, match="empty token"):
+        await KubeAuth(kubeconfig=kubeconfig)
+
+
+async def test_token_file_empty_is_ignored(tmp_path):
+    first, second = write_split_kubeconfig(
+        tmp_path, cluster={"server": "https://c.invalid"}, user={"tokenFile": ""}
+    )
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+    assert auth.token is None
+
+
 async def test_certs_not_encoded(kubeconfig_with_decoded_certs):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_decoded_certs)
     assert await anext(api.get("pods", namespace=kr8s.ALL))
@@ -442,6 +905,66 @@ async def test_certs_not_encoded(kubeconfig_with_decoded_certs):
 async def test_certs_with_encoded_line_breaks(kubeconfig_with_line_breaks_in_certs):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_line_breaks_in_certs)
     assert await anext(api.get("pods", namespace=kr8s.ALL))
+
+
+async def test_ssl_context_loads_certificates_off_the_event_loop(
+    k8s_cluster, monkeypatch
+):
+    threads = []
+    load_cert_chain = ssl.SSLContext.load_cert_chain
+
+    def recording_load_cert_chain(self, *args, **kwargs):
+        threads.append(threading.get_ident())
+        return load_cert_chain(self, *args, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", recording_load_cert_chain)
+    auth = await KubeAuth(kubeconfig=k8s_cluster.kubeconfig_path)
+
+    assert isinstance(await auth.ssl_context(), ssl.SSLContext)
+    assert threads
+    assert threading.get_ident() not in threads
+
+
+def _inline_tls_files(auth):
+    return [
+        Path(f)
+        for f in (auth.client_cert_file, auth.client_key_file, auth.server_ca_file)
+    ]
+
+
+async def test_inline_tls_temp_files_replaced_on_reauthenticate(k8s_cluster):
+    auth = await KubeAuth(kubeconfig=k8s_cluster.kubeconfig_path)
+    old_files = _inline_tls_files(auth)
+    assert all(f.exists() for f in old_files)
+
+    await auth.reauthenticate()
+    new_files = _inline_tls_files(auth)
+    assert all(f.exists() for f in new_files)
+    assert not any(f.exists() for f in old_files)
+    assert isinstance(await auth.ssl_context(), ssl.SSLContext)
+
+
+async def test_inline_tls_temp_files_removed_on_garbage_collection(k8s_cluster):
+    auth = await KubeAuth(kubeconfig=k8s_cluster.kubeconfig_path)
+    files = _inline_tls_files(auth)
+    assert all(f.exists() for f in files)
+
+    del auth
+    gc.collect()
+    assert not any(f.exists() for f in files)
+
+
+def test_inline_tls_temp_files_removed_on_exit(k8s_cluster):
+    script = (
+        "import kr8s\n"
+        f"api = kr8s.api(kubeconfig={str(k8s_cluster.kubeconfig_path)!r})\n"
+        "auth = api.auth\n"
+        "print(auth.client_cert_file, auth.client_key_file, auth.server_ca_file)\n"
+    )
+    output = subprocess.check_output([sys.executable, "-c", script], text=True)
+    files = [Path(f) for f in output.split()]
+    assert len(files) == 3
+    assert not any(f.exists() for f in files)
 
 
 @pytest.mark.parametrize(

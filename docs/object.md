@@ -68,15 +68,22 @@ print(pod.annotations)
 
 ## Methods
 
-Objects also have helper methods like {py:func}`.patch() <kr8s.objects.APIObject.patch()>`, {py:func}`.exists() <kr8s.objects.APIObject.exists()>`, {py:func}`.refresh() <kr8s.objects.APIObject.refresh()>` and {py:func}`.delete() <kr8s.objects.APIObject.delete()>` for interacting with Kubernetes resources.
+Objects also have helper methods like {py:func}`.apply() <kr8s.objects.APIObject.apply()>`, {py:func}`.patch() <kr8s.objects.APIObject.patch()>`, {py:func}`.replace() <kr8s.objects.APIObject.replace()>`, {py:func}`.exists() <kr8s.objects.APIObject.exists()>`, {py:func}`.refresh() <kr8s.objects.APIObject.refresh()>` and {py:func}`.delete() <kr8s.objects.APIObject.delete()>` for interacting with Kubernetes resources.
 
 `````{tab-set}
 
 ````{tab-item} Sync
 :sync: sync
 ```python
+# Create or update the Pod
+pod.apply()
+
 # Patch the Pod
 pod.patch({"metadata": {"labels": {"foo": "bar"}}})
+
+# Replace the Pod with the contents of pod.raw (keys missing from it are removed)
+pod.raw["metadata"]["labels"] = {"fizz": "buzz"}
+pod.replace()
 
 # Check the Pod exists
 pod.exists()
@@ -93,8 +100,15 @@ pod.delete()
 ````{tab-item} Async
 :sync: async
 ```python
+# Create or update the Pod
+await pod.apply()
+
 # Patch the Pod
 await pod.patch({"metadata": {"labels": {"foo": "bar"}}})
+
+# Replace the Pod with the contents of pod.raw (keys missing from it are removed)
+pod.raw["metadata"]["labels"] = {"fizz": "buzz"}
+await pod.replace()
 
 # Check the Pod exists
 await pod.exists()
@@ -126,7 +140,7 @@ pod.ready()
 
 # Exec a command in a Pod
 pod.exec(["uptime"])
-# CompletedExec(args=['uptime'], stdout=..., stderr=..., returncode=0)
+# CompletedExec(args=['uptime'], stdout=..., stderr=..., returncode=0, error=None)
 ```
 ````
 
@@ -142,7 +156,7 @@ await pod.ready()
 
 # Exec a command in a Pod
 await pod.exec(["uptime"])
-# CompletedExec(args=['uptime'], stdout=..., stderr=..., returncode=0)
+# CompletedExec(args=['uptime'], stdout=..., stderr=..., returncode=0, error=None)
 ```
 ````
 
@@ -343,7 +357,7 @@ CustomObject = new_class(
 
 The [](#kr8s.objects.APIObject) base class contains helper methods such as `.create()`, `.delete()`, `.patch()`, `.exists()`, etc.
 
-There are also optional helpers that can be enabled for resources that support them. For example you can enable `.scale()` for resources which support updating the number of replicas.
+There are also optional helpers that can be enabled for resources that support them. For example you can enable `.scale()` for resources which support updating the number of replicas. Like `kubectl scale`, `.scale()` patches the `scale` subresource when the resource has one, and patches the `scalable_spec` key otherwise. When the `scale` subresource exists, the write does not use `scalable_spec`. For a custom resource, set `scalable_spec` to the `specReplicasPath` of its CRD (without the leading `.spec.`), so that `.replicas` reads the same field.
 
 `````{tab-set}
 

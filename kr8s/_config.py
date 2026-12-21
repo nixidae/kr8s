@@ -8,7 +8,7 @@ import anyio
 import jsonpath
 import yaml
 
-from kr8s._data_utils import dict_list_pack, list_dict_unpack
+from kr8s._data_utils import dict_list_pack
 from kr8s._types import PathType
 
 # TODO Implement set cluster
@@ -100,10 +100,10 @@ class KubeConfigSet(KubeConfigMixin):
 
     @property
     def current_context(self) -> str:
-        """Return the current context from the first kubeconfig.
-
-        Context configuration from multiples files are ignored.
-        """
+        """Return the current context from the first kubeconfig that sets one."""
+        for config in self._configs:
+            if config.raw.get("current-context"):
+                return config.current_context
         return self._configs[0].current_context
 
     @property
@@ -117,7 +117,7 @@ class KubeConfigSet(KubeConfigMixin):
 
     async def use_namespace(self, namespace: str) -> None:
         for config in self._configs:
-            for context in config._raw["contexts"]:
+            for context in config.contexts:
                 if context["name"] == self.current_context:
                     context["context"]["namespace"] = namespace
             await config.save()
@@ -182,38 +182,53 @@ class KubeConfigSet(KubeConfigMixin):
     def preferences(self) -> dict:
         return self._configs[0].preferences
 
+    def _merge_named_entries(self, section: str, value_key: str) -> list[dict]:
+        """Merge named entries, preserving the first definition and its order."""
+        entries: dict[str, dict] = {}
+        for config in self._configs:
+            for entry in getattr(config, section) or []:
+                entries.setdefault(entry["name"], entry[value_key])
+        return dict_list_pack(entries, "name", value_key)
+
+    def _get_named_entry_path(self, section: str, name: str) -> Optional[PathType]:
+        """Return the path of the first config that defines a named entry."""
+        for config in self._configs:
+            if name in [entry["name"] for entry in getattr(config, section) or []]:
+                # A KubeConfig built from a dict has no path attribute.
+                return getattr(config, "path", None)
+        return None
+
+    def get_cluster_path(self, cluster_name: str) -> Optional[PathType]:
+        """Return the path of the config that defines a cluster.
+
+        Args:
+            cluster_name (str): The name of the cluster.
+
+        Returns ``None`` if the cluster comes from a dict config.
+        """
+        return self._get_named_entry_path("clusters", cluster_name)
+
+    def get_user_path(self, user_name: str) -> Optional[PathType]:
+        """Return the path of the config that defines a user.
+
+        Args:
+            user_name (str): The name of the user.
+
+        Returns ``None`` if the user comes from a dict config.
+        """
+        return self._get_named_entry_path("users", user_name)
+
     @property
     def clusters(self) -> list[dict]:
-        clusters = []
-        for config in self._configs:
-            if config.clusters:
-                clusters.extend(config.clusters)
-        # Unpack and repack to remove duplicates
-        unpacked = list_dict_unpack(clusters, "name", "cluster")
-        repacked = dict_list_pack(unpacked, "name", "cluster")
-        return repacked
+        return self._merge_named_entries("clusters", "cluster")
 
     @property
     def users(self) -> list[dict]:
-        users = []
-        for config in self._configs:
-            if config.users:
-                users.extend(config.users)
-        # Unpack and repack to remove duplicates
-        unpacked = list_dict_unpack(users, "name", "user")
-        repacked = dict_list_pack(unpacked, "name", "user")
-        return repacked
+        return self._merge_named_entries("users", "user")
 
     @property
     def contexts(self) -> list[dict]:
-        contexts = []
-        for config in self._configs:
-            if config.contexts:
-                contexts.extend(config.contexts)
-        # Unpack and repack to remove duplicates
-        unpacked = list_dict_unpack(contexts, "name", "context")
-        repacked = dict_list_pack(unpacked, "name", "context")
-        return repacked
+        return self._merge_named_entries("contexts", "context")
 
     @property
     def extensions(self) -> list[dict]:
@@ -250,7 +265,7 @@ class KubeConfig(KubeConfigMixin):
         async def f():
             if not self._raw:
                 async with await anyio.open_file(self.path) as fh:
-                    self._raw = yaml.safe_load(await fh.read())
+                    self._raw = yaml.safe_load(await fh.read()) or {}
             return self
 
         return f().__await__()

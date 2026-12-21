@@ -13,10 +13,12 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from functools import partial, update_wrapper
-from typing import Union, cast
+from typing import Literal, Union, cast, overload
+
+import httpx
 
 from . import asyncio, objects, portforward
-from ._api import ALL
+from ._api import ALL, DryRunOption, ValidateOption
 from ._api import Api as _AsyncApi
 from ._async_utils import as_sync_func as _as_sync_func
 from ._async_utils import as_sync_generator as _as_sync_generator
@@ -29,7 +31,9 @@ from ._exceptions import (
     ConnectionClosedError,
     ExecError,
     NotFoundError,
+    ProgressDeadlineExceededError,
     ServerError,
+    TaintNotFoundError,
 )
 from ._objects import APIObject
 from ._types import PathType
@@ -38,6 +42,9 @@ from .asyncio import (
 )
 from .asyncio import (
     api_resources as _api_resources,
+)
+from .asyncio import (
+    create as _create,
 )
 from .asyncio import (
     get as _get,
@@ -102,22 +109,58 @@ class Api(_AsyncApi):
             ),
         )
 
-    def watch(  # type: ignore[override]
+    @overload  # type: ignore[override]
+    def watch(
         self,
         kind: str,
         namespace: str | None = None,
         label_selector: str | dict | None = None,
         field_selector: str | dict | None = None,
         since: str | None = None,
-    ) -> Generator[tuple[str, objects.APIObject]]:
+        raw: Literal[False] = False,
+    ) -> Generator[tuple[str, objects.APIObject]]: ...
+
+    @overload
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        *,
+        raw: Literal[True],
+    ) -> Generator[tuple[str, dict]]: ...
+
+    @overload
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        raw: bool = False,
+    ) -> Generator[tuple[str, objects.APIObject | dict]]: ...
+
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        raw: bool = False,
+    ) -> Generator[tuple[str, objects.APIObject | dict]]:
         yield from cast(
-            Generator[tuple[str, objects.APIObject]],
+            Generator[tuple[str, objects.APIObject | dict]],
             _as_sync_generator(self.async_watch)(
                 kind,
                 namespace=namespace,
                 label_selector=label_selector,
                 field_selector=field_selector,
                 since=since,
+                raw=raw,
             ),
         )
 
@@ -127,9 +170,38 @@ class Api(_AsyncApi):
     def api_versions(self) -> Generator[str]:  # type: ignore[override]
         yield from _as_sync_generator(self.async_api_versions)()
 
-    def create(self, resources: list[objects.APIObject]):  # type: ignore[override]
+    def create(
+        self,
+        resources: list[objects.APIObject],  # type: ignore[override]
+        *,
+        validate: ValidateOption = "ignore",
+        dry_run: DryRunOption = "none",
+        ordered: bool = False,
+    ):
         return _as_sync_func(self.async_create)(
-            cast(list[asyncio.objects.APIObject], resources)
+            cast(list[asyncio.objects.APIObject], resources),
+            validate=validate,
+            dry_run=dry_run,
+            ordered=ordered,
+        )
+
+    def apply(
+        self,
+        resources: list[objects.APIObject],  # type: ignore[override]
+        *,
+        server_side: bool = False,
+        force_conflicts: bool = False,
+        validate: ValidateOption = "strict",
+        dry_run: DryRunOption = "none",
+        ordered: bool = False,
+    ):
+        return _as_sync_func(self.async_apply)(
+            cast(list[asyncio.objects.APIObject], resources),
+            server_side=server_side,
+            force_conflicts=force_conflicts,
+            validate=validate,
+            dry_run=dry_run,
+            ordered=ordered,
         )
 
 
@@ -201,6 +273,9 @@ def api(
     serviceaccount: str | None = None,
     namespace: str | None = None,
     context: str | None = None,
+    *,
+    field_manager: str | None = None,
+    timeout: float | httpx.Timeout | None = None,
 ) -> Api:
     """Create a :class:`kr8s.Api` object for interacting with the Kubernetes API.
 
@@ -212,6 +287,9 @@ def api(
         serviceaccount: The path of a service account to use
         namespace: The namespace to use
         context: The context to use
+        field_manager: The field manager to use for server-side apply
+        timeout: Seconds, or an :class:`httpx.Timeout`, before a request gives up.
+            ``None`` waits forever. Watches always wait forever.
 
     Returns:
         The API object
@@ -227,6 +305,8 @@ def api(
         serviceaccount=serviceaccount,
         namespace=namespace,
         context=context,
+        field_manager=field_manager,
+        timeout=timeout,
         _asyncio=False,
     )
     assert isinstance(ret, Api)
@@ -246,11 +326,42 @@ def whoami():
     return _as_sync_func(_whoami)(_asyncio=False)
 
 
-def create(resources: list[type[APIObject]], api=None):
-    """Creates resources in the Kubernetes cluster."""
+def create(resources: list[type[APIObject]], api=None, *, ordered: bool = False):
+    """Creates resources in the Kubernetes cluster.
+
+    Pass ``ordered=True`` to create one resource at a time, in list order,
+    stopping at the first error.
+    """
+    return _as_sync_func(partial(_create, _asyncio=False))(
+        cast(list[asyncio.objects.APIObject], resources), api=api, ordered=ordered
+    )
+
+
+def apply(
+    resources: list[type[APIObject]],
+    *,
+    server_side: bool = False,
+    force_conflicts: bool = False,
+    validate: ValidateOption = "strict",
+    dry_run: DryRunOption = "none",
+    api=None,
+    ordered: bool = False,
+):
+    """Creates or updates resources in the Kubernetes cluster using server-side apply.
+
+    Pass ``ordered=True`` to apply one resource at a time, in list order,
+    stopping at the first error.
+    """
     if api is None:
         api = _as_sync_func(_api)(_asyncio=False)
-    api.create(cast(list[asyncio.objects.APIObject], resources))
+    api.apply(
+        cast(list[asyncio.objects.APIObject], resources),
+        server_side=server_side,
+        force_conflicts=force_conflicts,
+        validate=validate,
+        dry_run=dry_run,
+        ordered=ordered,
+    )
 
 
 version = _as_sync_func(partial(_k8s_version, _asyncio=False))
@@ -268,6 +379,7 @@ __all__ = [
     "api_resources",
     "asyncio",
     "create",
+    "apply",
     "get",
     "objects",
     "portforward",
@@ -279,7 +391,9 @@ __all__ = [
     "ConnectionClosedError",
     "ExecError",
     "NotFoundError",
+    "ProgressDeadlineExceededError",
     "ServerError",
+    "TaintNotFoundError",
     "KUBERNETES_MINIMUM_SUPPORTED_VERSION",
     "KUBERNETES_MAXIMUM_SUPPORTED_VERSION",
 ]

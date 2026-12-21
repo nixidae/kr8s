@@ -224,6 +224,32 @@ await pod.create()
 
 `````
 
+### Create or update a ConfigMap with `apply`
+
+`````{tab-set}
+
+````{tab-item} Sync
+:sync: sync
+```python
+from kr8s.objects import ConfigMap
+
+cm = ConfigMap({"metadata": {"name": "my-configmap"}, "data": {"new-key": "new-value"}})
+cm.apply()
+```
+````
+
+````{tab-item} Async
+:sync: async
+```python
+from kr8s.asyncio.objects import ConfigMap
+
+cm = await ConfigMap({"metadata": {"name": "my-configmap"}, "data": {"new-key": "new-value"}})
+await cm.apply()
+```
+````
+
+`````
+
 ### Cordon a Node
 
 Cordon a Node to mark it as unschedulable.
@@ -305,7 +331,7 @@ pf = pod.portforward(remote_port=5000, local_port=5678)
 
 
 # Starts the port forward in a background thread
-pf.start()
+port = pf.start()
 
 # Your other code goes here
 
@@ -323,7 +349,7 @@ pod = await Pod.get("my-pod")
 pf = pod.portforward(remote_port=1234, local_port=5678)
 
 # Starts the port forward in a background task
-await pf.start()
+port = await pf.start()
 
 # Your other code goes here
 # WARNING: Your code must be async and non-blocking as the port forward and your code are sharing the same event loop

@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
+import functools
 from typing import Optional, Union
 
-from kr8s._api import Api
+import anyio
+
+from kr8s._api import Api, DryRunOption, ValidateOption
 from kr8s._objects import APIObject
 
 from ._api import api as _api
@@ -88,6 +91,7 @@ async def watch(
     field_selector: Optional[Union[str, dict]] = None,
     since: Optional[str] = None,
     api=None,
+    raw: bool = False,
     _asyncio=True,
 ):
     if api is None:
@@ -98,6 +102,7 @@ async def watch(
         label_selector=label_selector,
         field_selector=field_selector,
         since=since,
+        raw=raw,
     ):
         yield (t, o)
 
@@ -114,14 +119,68 @@ async def whoami(api=None, _asyncio=True):
     return await api.async_whoami()
 
 
-async def create(resources: list[APIObject], api=None, _asyncio=True):
+async def create(
+    resources: list[APIObject], api=None, _asyncio=True, *, ordered: bool = False
+):
     """Create resources in the Kubernetes cluster."""
     if api is None:
-        api = await _api(_asyncio=_asyncio)
-    return await api.async_create(resources)
+        # Each resource keeps the api it is bound to.
+        if ordered:
+            for resource in resources:
+                await resource.async_create()
+            return None
+        async with anyio.create_task_group() as tg:
+            for resource in resources:
+                tg.start_soon(resource.async_create)
+        return None
+    return await api.async_create(resources, ordered=ordered)
+
+
+async def apply(
+    resources: list[APIObject],
+    api=None,
+    _asyncio=True,
+    *,
+    server_side: bool = False,
+    force_conflicts: bool = False,
+    validate: ValidateOption = "strict",
+    dry_run: DryRunOption = "none",
+    ordered: bool = False,
+) -> None:
+    """Create or update resources in the Kubernetes cluster using server-side apply."""
+    if api is None:
+        # No api asked for, so each resource keeps the one it is bound to,
+        # the same rule `create` follows.
+        applies = [
+            functools.partial(
+                resource.async_apply,
+                server_side=server_side,
+                force_conflicts=force_conflicts,
+                validate=validate,
+                dry_run=dry_run,
+            )
+            for resource in resources
+        ]
+        if ordered:
+            for apply_one in applies:
+                await apply_one()
+            return None
+        async with anyio.create_task_group() as tg:
+            for apply_one in applies:
+                tg.start_soon(apply_one)
+        return None
+    return await api.async_apply(
+        resources,
+        server_side=server_side,
+        force_conflicts=force_conflicts,
+        validate=validate,
+        dry_run=dry_run,
+        ordered=ordered,
+    )
 
 
 create.__doc__ = Api.create.__doc__
+apply.__doc__ = Api.apply.__doc__
 get.__doc__ = Api.get.__doc__
 version.__doc__ = Api.version.__doc__
 watch.__doc__ = Api.watch.__doc__

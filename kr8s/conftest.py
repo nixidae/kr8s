@@ -6,7 +6,7 @@ import socket
 import subprocess
 import tempfile
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import anyio
@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from kr8s._api import Api
-from kr8s._testutils import set_env
+from kr8s._testutils import set_env, unset_env
 
 HERE = Path(__file__).parent.resolve()
 DEFAULT_LABELS = {"created-by": "kr8s-tests"}
@@ -112,6 +112,28 @@ async def example_deployment_spec(ns, pause_image):
 
 
 @pytest.fixture
+async def example_job_spec(ns, pause_image):
+    name = "example-" + uuid.uuid4().hex[:10]
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": name,
+            "namespace": ns,
+            "labels": {"hello": "world", **DEFAULT_LABELS},
+        },
+        "spec": {
+            "template": {
+                "spec": {
+                    "containers": [{"name": "pause", "image": pause_image}],
+                    "restartPolicy": "Never",
+                }
+            }
+        },
+    }
+
+
+@pytest.fixture
 async def example_crd_spec():
     spec = {
         "apiVersion": "apiextensions.k8s.io/v1",
@@ -167,7 +189,7 @@ def run_id():
 
 @pytest.fixture(autouse=True)
 def ns(k8s_cluster, run_id):
-    name = f"kr8s-pytest-{run_id}-{uuid.uuid4().hex[:4]}"
+    name = f"kr8s-pytest-{run_id}-{uuid.uuid4().hex[:10]}"
     k8s_cluster.kubectl("create", "namespace", name)
     yield name
     k8s_cluster.kubectl("delete", "namespace", name, "--wait=false")
@@ -188,20 +210,29 @@ async def kubectl_proxy(k8s_cluster):
 
 
 @pytest.fixture(scope="session")
-def k8s_token(k8s_cluster):
-    # Apply the serviceaccount.yaml
-    k8s_cluster.kubectl(
-        "apply", "-f", str(HERE / "tests" / "resources" / "serviceaccount.yaml")
-    )
-    yield k8s_cluster.kubectl("create", "token", "pytest")
-    # Delete the serviceaccount.yaml
-    k8s_cluster.kubectl(
-        "delete", "-f", str(HERE / "tests" / "resources" / "serviceaccount.yaml")
-    )
+def k8s_serviceaccounts(k8s_cluster):
+    """Apply the test service accounts and the roles bound to them."""
+    path = str(HERE / "tests" / "resources" / "serviceaccount.yaml")
+    k8s_cluster.kubectl("apply", "-f", path)
+    yield
+    k8s_cluster.kubectl("delete", "-f", path)
 
 
-@pytest.fixture
-def serviceaccount(k8s_cluster, k8s_token, ns):
+@pytest.fixture(scope="session")
+def k8s_token(k8s_cluster, k8s_serviceaccounts):
+    """A token for a service account with get, list and watch on Pods."""
+    return k8s_cluster.kubectl("create", "token", "pytest")
+
+
+@pytest.fixture(scope="session")
+def k8s_get_only_token(k8s_cluster, k8s_serviceaccounts):
+    """A token for a service account with get on Pods and nothing else."""
+    return k8s_cluster.kubectl("create", "token", "pytest-get-only")
+
+
+@contextmanager
+def _serviceaccount_dir(k8s_cluster, token, namespace):
+    """The directory a Pod's service account is mounted at, built from a token."""
     # Load kubeconfig
     kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
 
@@ -213,6 +244,7 @@ def serviceaccount(k8s_cluster, k8s_token, ns):
     with (
         tempfile.TemporaryDirectory() as tempdir,
         set_env(KUBERNETES_SERVICE_HOST=host, KUBERNETES_SERVICE_PORT=port),
+        unset_env("POD_NAMESPACE"),
     ):
         tempdir = Path(tempdir)
         # Create ca.crt in tempdir from the certificate-authority-data in kubeconfig
@@ -221,12 +253,72 @@ def serviceaccount(k8s_cluster, k8s_token, ns):
                 kubeconfig["clusters"][0]["cluster"]["certificate-authority-data"]
             ).decode()
         )
-        (tempdir / "token").write_text(k8s_token)
-        (tempdir / "namespace").write_text(ns)
+        (tempdir / "token").write_text(token)
+        (tempdir / "namespace").write_text(namespace)
         yield str(tempdir)
+
+
+@pytest.fixture
+def serviceaccount(k8s_cluster, k8s_token, ns):
+    with _serviceaccount_dir(k8s_cluster, k8s_token, ns) as path:
+        yield path
+
+
+@pytest.fixture
+def get_only_serviceaccount(k8s_cluster, k8s_get_only_token, ns):
+    with _serviceaccount_dir(k8s_cluster, k8s_get_only_token, ns) as path:
+        yield path
+
+
+@pytest.fixture
+def split_kubeconfig(tmp_path):
+    """Kubeconfig files that set current-context in different ways."""
+    files = {
+        "creds": {"users": [{"name": "spare", "user": {"token": "spare"}}]},
+        "unset": {
+            "current-context": "",
+            "contexts": [
+                {
+                    "name": "unset",
+                    "context": {"cluster": "other", "user": "main", "namespace": "c"},
+                }
+            ],
+        },
+        "empty": None,
+        "main": {
+            "current-context": "main",
+            "clusters": [
+                {"name": "main", "cluster": {"server": "https://main.invalid"}},
+                {"name": "other", "cluster": {"server": "https://other.invalid"}},
+            ],
+            "users": [{"name": "main", "user": {"token": "main"}}],
+            "contexts": [
+                {
+                    "name": "main",
+                    "context": {"cluster": "main", "user": "main", "namespace": "a"},
+                },
+                {
+                    "name": "other",
+                    "context": {"cluster": "other", "user": "main", "namespace": "b"},
+                },
+            ],
+        },
+        "later": {
+            "current-context": "other",
+            "clusters": [],
+            "users": [],
+            "contexts": [],
+        },
+    }
+    paths = {}
+    for name, data in files.items():
+        paths[name] = tmp_path / f"{name}.yaml"
+        paths[name].write_text("" if data is None else yaml.safe_dump(data))
+    return paths
 
 
 @pytest.fixture(autouse=True)
 def ensure_new_api_between_tests():
     yield
     Api._instances.clear()
+    Api._api_resources_cache.clear()
