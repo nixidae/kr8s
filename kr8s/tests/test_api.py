@@ -679,6 +679,18 @@ async def test_apply_returns_the_merged_object(example_pod_spec):
     assert not await pod.exists()
 
 
+@pytest.mark.parametrize("server_side", [False, True])
+async def test_apply_a_character_outside_the_bmp(example_pod_spec, server_side):
+    """The server parses a server-side apply body as YAML, which refuses the
+    surrogate pair escape of a character such as 🏆."""
+    pod = await Pod(example_pod_spec)
+    pod.annotations = {"kr8s.io/trophy": "🏆"}
+
+    merged = await pod.apply(server_side=server_side, dry_run="server")
+
+    assert merged["metadata"]["annotations"]["kr8s.io/trophy"] == "🏆"
+
+
 async def test_a_failed_apply_leaves_managed_fields_alone(example_pod_spec):
     """The apply body is built from a copy, so a request that never succeeds
     does not leave the caller's object stripped of a field it had."""

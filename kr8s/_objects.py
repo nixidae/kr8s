@@ -498,7 +498,10 @@ class APIObject:
                 version=self.version,
                 url=f"{self.endpoint}/{self.name}",
                 namespace=self.namespace,
-                content=json.dumps(body),
+                # The server parses an apply-patch body as YAML, and YAML
+                # rejects the surrogate pair escapes that ensure_ascii writes
+                # for a character outside the BMP, such as most emoji.
+                content=json.dumps(body, ensure_ascii=False),
                 headers={"Content-Type": _apply_op_content_type(op_type)},
                 params=params,
             ) as resp:
