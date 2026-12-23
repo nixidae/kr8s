@@ -378,20 +378,29 @@ class APIObject:
         *,
         validate: ValidateOption = "ignore",
         dry_run: DryRunOption = "none",
+        api: Api | None = None,
     ) -> dict:
         """Create this object in Kubernetes.
+
+        Args:
+            validate: How the API server treats fields it does not know.
+            dry_run: ``"server"`` (or ``True``) asks the API server what the
+                create would do, without storing it.
+            api: Send the request through this API client instead of the one
+                bound to this object. The binding is not changed.
 
         Returns:
             The object as the API server stored it, or would have stored it
             for a dry run.
         """
-        assert self.api
+        api = api or self.api
+        assert api
 
         params = {"fieldValidation": self._field_validation_header(validate)}
         dry_run_param = _dry_run_param(dry_run)
         if dry_run_param:
             params["dryRun"] = dry_run_param
-        async with self.api.call_api(
+        async with api.call_api(
             "POST",
             version=self.version,
             url=self.endpoint,
@@ -412,9 +421,22 @@ class APIObject:
         *,
         validate: ValidateOption = "ignore",
         dry_run: DryRunOption = "none",
+        api: Api | None = None,
     ) -> dict:
-        """Create this object in Kubernetes."""
-        return await self.async_create(validate=validate, dry_run=dry_run)
+        """Create this object in Kubernetes.
+
+        Args:
+            validate: How the API server treats fields it does not know.
+            dry_run: ``"server"`` (or ``True``) asks the API server what the
+                create would do, without storing it.
+            api: Send the request through this API client instead of the one
+                bound to this object. The binding is not changed.
+
+        Returns:
+            The object as the API server stored it, or would have stored it
+            for a dry run.
+        """
+        return await self.async_create(validate=validate, dry_run=dry_run, api=api)
 
     async def async_apply(
         self,
@@ -512,7 +534,9 @@ class APIObject:
                 # The object does not exist yet, so the apply becomes a
                 # create. `dry_run` has to come with it, or a dry run of an
                 # apply that creates would create for real.
-                return await self.async_create(validate=validate, dry_run=dry_run)
+                return await self.async_create(
+                    validate=validate, dry_run=dry_run, api=api
+                )
             else:
                 raise
 
@@ -1159,8 +1183,11 @@ class APIObjectSyncMixin(APIObject):
         *,
         validate: ValidateOption = "ignore",
         dry_run: DryRunOption = "none",
+        api: Api | None = None,
     ):
-        return as_sync_func(self.async_create)(validate=validate, dry_run=dry_run)
+        return as_sync_func(self.async_create)(
+            validate=validate, dry_run=dry_run, api=api
+        )
 
     def apply(
         self,

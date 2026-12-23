@@ -634,6 +634,54 @@ async def test_apply_uses_the_api_it_is_given(example_pod_spec):
     await pod.delete()
 
 
+async def test_client_side_apply_creates_through_the_api_it_is_given(
+    example_pod_spec,
+):
+    """A client-side apply of a missing object creates it, and the create
+    goes through the same api as the patch that found it missing."""
+    bound = await kr8s.asyncio.api(field_manager="bound-to-the-object")
+    other = await kr8s.asyncio.api(field_manager="other-manager")
+    pod = await Pod(example_pod_spec, api=bound)
+
+    with patch.object(bound, "call_api", wraps=bound.call_api) as bound_spy:
+        with patch.object(other, "call_api", wraps=other.call_api) as other_spy:
+            await kr8s.asyncio.apply([pod], api=other)
+
+    assert [c.args[0] for c in other_spy.call_args_list] == ["PATCH", "POST"]
+    assert not bound_spy.called
+    assert await pod.exists()
+    await pod.delete()
+
+
+async def test_create_through_the_api_it_is_given(example_pod_spec):
+    bound = await kr8s.asyncio.api(field_manager="bound-to-the-object")
+    other = await kr8s.asyncio.api(field_manager="other-manager")
+    pod = await Pod(example_pod_spec, api=bound)
+
+    with patch.object(bound, "call_api", wraps=bound.call_api) as bound_spy:
+        with patch.object(other, "call_api", wraps=other.call_api) as other_spy:
+            await pod.create(api=other)
+
+    assert [c.args[0] for c in other_spy.call_args_list] == ["POST"]
+    assert not bound_spy.called
+    assert pod.api is bound
+    await pod.delete()
+
+
+def test_create_through_the_api_it_is_given_sync(example_pod_spec):
+    bound = kr8s.api(field_manager="bound-to-the-object")
+    other = kr8s.api(field_manager="other-manager")
+    pod = SyncPod(example_pod_spec, api=bound)
+
+    with patch.object(bound, "call_api", wraps=bound.call_api) as bound_spy:
+        with patch.object(other, "call_api", wraps=other.call_api) as other_spy:
+            pod.create(api=other)
+
+    assert [c.args[0] for c in other_spy.call_args_list] == ["POST"]
+    assert not bound_spy.called
+    pod.delete()
+
+
 async def test_apply_without_an_api_keeps_the_objects_binding(example_pod_spec):
     """With no argument each resource keeps the api it is bound to, so
     `apply([obj])` and `obj.apply()` reach the same cluster."""
