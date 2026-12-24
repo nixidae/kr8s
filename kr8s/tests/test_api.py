@@ -6,6 +6,7 @@ import logging
 import queue
 import sys
 import threading
+import uuid
 import warnings
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
@@ -22,7 +23,8 @@ from kr8s._constants import (
     KUBERNETES_MINIMUM_SUPPORTED_VERSION,
 )
 from kr8s._exceptions import APITimeoutError, ExecError, ServerError
-from kr8s.asyncio.objects import Pod, Service, Table
+from kr8s._objects import APIObject
+from kr8s.asyncio.objects import Namespace, Pod, Service, Table
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 
@@ -697,6 +699,78 @@ async def test_apply_without_an_api_keeps_the_objects_binding(example_pod_spec):
         "bound-to-the-object" in managers
     ), f"apply ignored the api the pod is bound to; managers={managers}"
     await pod.delete()
+
+
+@pytest.mark.parametrize("given_api", [False, True])
+@pytest.mark.parametrize("ordered", [False, True])
+async def test_apply_ordered_sends_one_at_a_time(
+    example_pod_spec, example_service_spec, given_api, ordered
+):
+    resources = [await Pod(example_pod_spec), await Service(example_service_spec)]
+    started = []
+    in_flight = []
+
+    async def fake_apply(self, **kwargs):
+        started.append(self.kind)
+        in_flight.append(self)
+        await anyio.lowlevel.checkpoint()
+        assert len(in_flight) == (1 if ordered else len(resources))
+        await anyio.lowlevel.checkpoint()
+        in_flight.remove(self)
+
+    api = await kr8s.asyncio.api() if given_api else None
+    with patch.object(APIObject, "async_apply", fake_apply):
+        await kr8s.asyncio.apply(resources, api=api, server_side=True, ordered=ordered)
+    assert started == ["Pod", "Service"]
+
+
+async def test_apply_ordered_namespace_first(example_pod_spec):
+    name = "kr8s-ordered-" + uuid.uuid4().hex[:10]
+    namespace = await Namespace(
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}}
+    )
+    spec = copy.deepcopy(example_pod_spec)
+    spec["metadata"]["namespace"] = name
+    pod = await Pod(spec)
+    try:
+        api = await kr8s.asyncio.api()
+        await api.apply(
+            [namespace, pod], server_side=True, force_conflicts=True, ordered=True
+        )
+        assert await pod.exists()
+    finally:
+        await namespace.delete()
+
+
+async def test_apply_ordered_stops_at_first_error(example_pod_spec):
+    bad_spec = copy.deepcopy(example_pod_spec)
+    bad_spec["metadata"]["name"] = "Not_A_Valid_Name"
+    bad = await Pod(bad_spec)
+    good = await Pod(example_pod_spec)
+    with pytest.raises(ServerError) as exc_info:
+        await kr8s.asyncio.apply([bad, good], server_side=True, ordered=True)
+    assert exc_info.value.response.status_code == 422
+    assert not await good.exists()
+
+
+def test_apply_ordered_sync(example_pod_spec, example_service_spec):
+    bad_spec = copy.deepcopy(example_pod_spec)
+    bad_spec["metadata"]["name"] = "Not_A_Valid_Name"
+    with pytest.raises(ServerError):
+        kr8s.apply(
+            [SyncPod(bad_spec), SyncPod(example_pod_spec)],
+            server_side=True,
+            ordered=True,
+        )
+    assert not SyncPod(example_pod_spec).exists()
+
+    pod = SyncPod(example_pod_spec)
+    service = SyncService(example_service_spec)
+    kr8s.api().apply([pod, service], server_side=True, ordered=True)
+    assert pod.exists()
+    assert service.exists()
+    pod.delete()
+    service.delete()
 
 
 async def test_apply_takes_a_field_manager_per_call(example_pod_spec):

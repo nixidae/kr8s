@@ -148,6 +148,7 @@ class Api(_AsyncApi):
         force_conflicts: bool = False,
         validate: ValidateOption = "strict",
         dry_run: DryRunOption = "none",
+        ordered: bool = False,
     ):
         return _as_sync_func(self.async_apply)(
             cast(list[asyncio.objects.APIObject], resources),
@@ -155,6 +156,7 @@ class Api(_AsyncApi):
             force_conflicts=force_conflicts,
             validate=validate,
             dry_run=dry_run,
+            ordered=ordered,
         )
 
 
@@ -290,8 +292,13 @@ def apply(
     validate: ValidateOption = "strict",
     dry_run: DryRunOption = "none",
     api=None,
+    ordered: bool = False,
 ):
-    """Creates or updates resources in the Kubernetes cluster using server-side apply."""
+    """Creates or updates resources in the Kubernetes cluster using server-side apply.
+
+    Pass ``ordered=True`` to apply one resource at a time, in list order,
+    stopping at the first error.
+    """
     if api is None:
         api = _as_sync_func(_api)(_asyncio=False)
     api.apply(
@@ -300,6 +307,7 @@ def apply(
         force_conflicts=force_conflicts,
         validate=validate,
         dry_run=dry_run,
+        ordered=ordered,
     )
 
 

@@ -133,22 +133,29 @@ async def apply(
     force_conflicts: bool = False,
     validate: ValidateOption = "strict",
     dry_run: DryRunOption = "none",
+    ordered: bool = False,
 ) -> None:
     """Create or update resources in the Kubernetes cluster using server-side apply."""
     if api is None:
         # No api asked for, so each resource keeps the one it is bound to,
         # the same rule `create` follows.
+        applies = [
+            functools.partial(
+                resource.async_apply,
+                server_side=server_side,
+                force_conflicts=force_conflicts,
+                validate=validate,
+                dry_run=dry_run,
+            )
+            for resource in resources
+        ]
+        if ordered:
+            for apply_one in applies:
+                await apply_one()
+            return None
         async with anyio.create_task_group() as tg:
-            for resource in resources:
-                tg.start_soon(
-                    functools.partial(
-                        resource.async_apply,
-                        server_side=server_side,
-                        force_conflicts=force_conflicts,
-                        validate=validate,
-                        dry_run=dry_run,
-                    )
-                )
+            for apply_one in applies:
+                tg.start_soon(apply_one)
         return None
     return await api.async_apply(
         resources,
@@ -156,6 +163,7 @@ async def apply(
         force_conflicts=force_conflicts,
         validate=validate,
         dry_run=dry_run,
+        ordered=ordered,
     )
 
 

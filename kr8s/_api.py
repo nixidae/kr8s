@@ -824,24 +824,31 @@ class Api:
         force_conflicts: bool = False,
         validate: ValidateOption = "strict",
         dry_run: DryRunOption = "none",
+        ordered: bool = False,
     ):
         """Use server-side apply to create or update resources."""
+        # Pass `self`, for the same reason `async_create` does: the
+        # request would otherwise go through whichever API the
+        # resource is bound to, and the `api` argument of
+        # `kr8s.apply()` would decide nothing.
+        applies = [
+            functools.partial(
+                resource.async_apply,
+                server_side=server_side,
+                force_conflicts=force_conflicts,
+                validate=validate,
+                dry_run=dry_run,
+                api=self,
+            )
+            for resource in resources
+        ]
+        if ordered:
+            for apply_one in applies:
+                await apply_one()
+            return
         async with anyio.create_task_group() as tg:
-            for resource in resources:
-                # Pass `self`, for the same reason `async_create` does: the
-                # request would otherwise go through whichever API the
-                # resource is bound to, and the `api` argument of
-                # `kr8s.apply()` would decide nothing.
-                tg.start_soon(
-                    functools.partial(
-                        resource.async_apply,
-                        server_side=server_side,
-                        force_conflicts=force_conflicts,
-                        validate=validate,
-                        dry_run=dry_run,
-                        api=self,
-                    )
-                )
+            for apply_one in applies:
+                tg.start_soon(apply_one)
 
     async def apply(
         self,
@@ -851,14 +858,32 @@ class Api:
         force_conflicts: bool = False,
         validate: ValidateOption = "strict",
         dry_run: DryRunOption = "none",
+        ordered: bool = False,
     ):
-        """Use server-side apply to create or update resources."""
+        """Use server-side apply to create or update resources.
+
+        Args:
+            resources: The resources to apply.
+            server_side: Use server-side apply.
+            force_conflicts: Take ownership of fields another manager owns.
+            validate: How the server treats unknown or duplicate fields.
+            dry_run: Send the request as a dry run.
+            ordered: Apply one resource at a time, in list order, and stop at
+                the first error. Use this when a resource needs one before it
+                in the list, such as a Pod and its Namespace. By default all
+                resources are applied at the same time.
+
+        Raises:
+            ServerError: With ``ordered=True``, the error of the first
+                resource that fails. The resources after it are not applied.
+        """
         return await self.async_apply(
             resources,
             server_side=server_side,
             force_conflicts=force_conflicts,
             validate=validate,
             dry_run=dry_run,
+            ordered=ordered,
         )
 
     @property
