@@ -58,6 +58,46 @@ logger = logging.getLogger(__name__)
 
 JSONPATH_CONDITION_EXPRESSION = r"jsonpath='{(?P<expression>.*?)}'=(?P<condition>.*)"
 
+# The API groups built into the API server: those in
+# client-go/kubernetes/scheme/register.go, plus apiextensions.k8s.io and
+# apiregistration.k8s.io. Client-side apply sends these a strategic merge
+# patch and any other group a JSON merge patch. Without OpenAPI, kubectl sends
+# a strategic merge patch to the types in its scheme and a merge patch to the
+# rest (kubectl/pkg/cmd/apply/patcher.go). The API server also serves the two
+# extra groups as built-in types that take one. The API server refuses a
+# strategic merge patch for a custom resource with 415. Update this set when
+# Kubernetes adds a group: a missing group gets a merge patch, which replaces
+# lists instead of merging them.
+STRATEGIC_MERGE_PATCH_GROUPS = frozenset(
+    {
+        "",
+        "admissionregistration.k8s.io",
+        "apiextensions.k8s.io",
+        "apiregistration.k8s.io",
+        "apps",
+        "authentication.k8s.io",
+        "authorization.k8s.io",
+        "autoscaling",
+        "batch",
+        "certificates.k8s.io",
+        "coordination.k8s.io",
+        "discovery.k8s.io",
+        "events.k8s.io",
+        "extensions",
+        "flowcontrol.apiserver.k8s.io",
+        "internal.apiserver.k8s.io",
+        "lifecycle.k8s.io",
+        "networking.k8s.io",
+        "node.k8s.io",
+        "policy",
+        "rbac.authorization.k8s.io",
+        "resource.k8s.io",
+        "scheduling.k8s.io",
+        "storage.k8s.io",
+        "storagemigration.k8s.io",
+    }
+)
+
 
 class APIObject:
     """Base class for Kubernetes objects."""
@@ -490,7 +530,13 @@ class APIObject:
                     "force_conflicts=True is ignored when not using server-side apply"
                 )
 
-        op_type: ApplyOpTypes = "ssa" if server_side else "strategic"
+        op_type: ApplyOpTypes
+        if server_side:
+            op_type = "ssa"
+        elif self.version.rpartition("/")[0] in STRATEGIC_MERGE_PATCH_GROUPS:
+            op_type = "strategic"
+        else:
+            op_type = "merge"
 
         try:
             async with api.call_api(

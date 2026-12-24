@@ -722,6 +722,53 @@ async def test_apply_twice_over_the_same_object(example_pod_spec, server_side):
     assert await pod.exists(), "Pod should still exist after a second apply"
 
 
+async def test_apply_custom_resource(example_crd, ns):
+    """A custom resource takes no strategic merge patch, so the API server
+    refuses one with 415 before it looks the object up. Client-side apply
+    has to send a merge patch, as kubectl does for a type it does not know."""
+    await example_crd.wait("condition=Established", timeout=60)
+    Shirt = kr8s.asyncio.objects.new_class(
+        "Shirt", version="stable.example.com/v1", plural="shirts"
+    )
+    spec = {
+        "apiVersion": "stable.example.com/v1",
+        "kind": "Shirt",
+        "metadata": {"name": "applied", "namespace": ns},
+        "spec": {"color": "red"},
+    }
+    shirt = await Shirt(spec)
+    await shirt.apply()
+    assert await shirt.exists(), "apply should create the custom resource"
+
+    spec["spec"]["color"] = "blue"
+    await (await Shirt(spec)).apply()
+    shirt = await Shirt.get("applied", namespace=ns)
+    assert shirt.spec.color == "blue", "apply should update the custom resource"
+
+
+async def test_apply_merges_lists_of_builtin_objects(example_deployment_spec):
+    """A built-in kind still gets a strategic merge patch, which merges
+    containers by name. A container that another client added survives a
+    second apply of the same manifest."""
+    spec = copy.deepcopy(example_deployment_spec)
+    spec["spec"]["replicas"] = 0
+    deployment = await kr8s.asyncio.objects.Deployment(spec)
+    await deployment.create()
+    sidecar = {**spec["spec"]["template"]["spec"]["containers"][0], "name": "sidecar"}
+    await deployment.patch(
+        [{"op": "add", "path": "/spec/template/spec/containers/-", "value": sidecar}],
+        type="json",
+    )
+
+    await (await kr8s.asyncio.objects.Deployment(spec)).apply()
+    await deployment.refresh()
+    assert [c.name for c in deployment.spec.template.spec.containers] == [
+        "pause",
+        "sidecar",
+    ]
+    await deployment.delete()
+
+
 @pytest.mark.parametrize("dry_run", ["server", True])
 async def test_apply_dry_run_does_not_persist(example_pod_spec, dry_run):
     pod = await Pod(example_pod_spec)
